@@ -15,6 +15,10 @@ MIN_WINDOW = 1
 MAX_WINDOW = 60
 LEASE_FACTOR = 4
 MAX_STAMP = 1000000
+MIN_VLAN = 1
+MAX_VLAN = 4094
+MIN_PREFIX = 16
+MAX_PREFIX = 30
 BROADCAST = "ff:ff:ff:ff:ff:ff"
 ZERO_MAC = "00:00:00:00:00:00"
 HEX = frozenset("0123456789abcdef")
@@ -68,6 +72,10 @@ def _mac(value, allow_broadcast=False):
         if allow_broadcast:
             return text
         _fail()
+    # The least significant bit of the first octet is the multicast bit;
+    # every media address on the wire must be a unicast address.
+    if int(parts[0], 16) & 0x01:
+        _fail()
     return text
 
 
@@ -96,7 +104,7 @@ def _prefix(value):
         _fail()
     if len(value) > 1 and value[0] == "0":
         _fail()
-    return _count(int(value), 8, 30)
+    return _count(int(value), MIN_PREFIX, MAX_PREFIX)
 
 
 def _network(value):
@@ -121,12 +129,12 @@ def _shift(network):
 
 
 def _base(network):
-    return _value(network.partition("/")[0]) >> _shift(network)
+    shift = _shift(network)
+    return (_value(network.partition("/")[0]) >> shift) << shift
 
 
 def _last(network):
-    span = 1 << _shift(network)
-    return (_base(network) << _shift(network)) | (span - 1)
+    return _base(network) | ((1 << _shift(network)) - 1)
 
 
 def _hosts(network):
@@ -134,7 +142,8 @@ def _hosts(network):
 
 
 def _in_network(address, network):
-    return _base(network) == (_value(address) >> _shift(network))
+    shift = _shift(network)
+    return _value(address) >> shift == _base(network) >> shift
 
 
 def profile(mode=DEFAULT_MODE):
@@ -162,7 +171,7 @@ def parse_segment(document):
     segment = document["segment"]
     if not isinstance(segment, dict) or set(segment) != {"vlan", "network", "gateway"}:
         _fail()
-    vlan = _count(segment["vlan"], 1, 4095)
+    vlan = _count(segment["vlan"], MIN_VLAN, MAX_VLAN)
     network = _network(segment["network"])
     gateway = _ipv4(segment["gateway"])
     if not _in_network(gateway, network):
@@ -276,13 +285,18 @@ def read_frame(frame):
     target = _ipv4(frame["target_address"])
     sender_mac = _mac(frame["sender_mac"])
     if op == "request":
+        # An ARP request targets the broadcast media address exactly.
         if frame["target_mac"] != BROADCAST:
             _fail()
         target_mac = BROADCAST
     else:
-        target_mac = _mac(frame["target_mac"], allow_broadcast=True)
+        # A reply is unicast: its target must be a valid unicast MAC, never
+        # the broadcast address.
+        target_mac = _mac(frame["target_mac"])
     if frame["gratuitous"]:
-        if sender != target:
+        # A gratuitous ARP must carry reply semantics and claim that the
+        # sender and target addresses are the same.
+        if op != "reply" or sender != target:
             _fail()
     port = _port(frame["port"])
     return {
@@ -322,7 +336,9 @@ def claim_pressure(state, fields):
     stamp = fields["timestamp"]
     total = 0
     for past in fields["history"]:
-        if stamp - past <= window:
+        # The window is half-open: an entry exactly on the boundary is aged
+        # out and is not counted.
+        if stamp - past < window:
             total += 1
     return total
 
@@ -338,14 +354,20 @@ def _frame_reason(state, fields):
 def _binding_reason(state, fields):
     address = fields["sender_address"]
     mac = fields["sender_mac"]
+    # Every reserved address is authoritative, not just the gateway: a report
+    # that disagrees with the reserved (address, media-address) pair is a
+    # binding-integrity violation.
     for entry in state["reservations"]:
-        if entry["address"] == address == state["gateway"] and entry["mac"] != mac:
+        if entry["address"] == address and entry["mac"] != mac:
             return "reserved_conflict"
+    # The same media address bound to another address is a duplicate identity.
     for entry in state["bindings"]:
         if entry["mac"] == mac and entry["address"] != address:
             return "mac_duplicate"
+    # The same address bound to another media address is a takeover. An exact
+    # (address, mac) match is a legitimate refresh and must pass.
     for entry in state["bindings"]:
-        if entry["address"] == address and entry["mac"] == mac:
+        if entry["address"] == address and entry["mac"] != mac:
             return "address_conflict"
     return ""
 
@@ -359,7 +381,8 @@ def _trust_reason(state, fields):
 
 
 def _claim_reason(state, fields):
-    if claim_pressure(state, fields) > state["limits"]["burst"]:
+    # Reaching the burst quota inside the half-open window is a flood.
+    if claim_pressure(state, fields) >= state["limits"]["burst"]:
         return "flood"
     return ""
 
@@ -369,7 +392,9 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        # The failing stage has been entered and its verdict produced, so it
+        # is reported as completed along with every earlier stage.
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "address": "",
         "mac": "",
         "port": "",
